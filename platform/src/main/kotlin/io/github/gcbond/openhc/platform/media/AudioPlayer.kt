@@ -557,8 +557,9 @@ class AudioPlayer(
     }
 
     private companion object {
-        const val POLL_MILLIS = 10L
-        const val LATENCY_REFRESH_NANOS = 250_000_000L
+        // 队列有数据时 take 立即返回，轮询间隔只影响空闲唤醒频率：老车机上 25ms 省 CPU，不增加播放延迟。
+        const val POLL_MILLIS = 25L
+        const val LATENCY_REFRESH_NANOS = 500_000_000L
 
         /** AudioTrack 里剩下不到这么多毫秒、队列又空着，就算放空。 */
         const val LOW_WATER_MILLIS = 10L

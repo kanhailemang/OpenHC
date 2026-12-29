@@ -148,6 +148,9 @@ class AudioFocusPolicy(private val systemDucks: Boolean) {
         var soundStoppedAt: Long? = null
         var requestedAt = 0L
 
+        /** 进入 DUCKED / LOST_TRANSIENT 的时间（压低看门狗用，见 [DUCK_MAX_MILLIS]）。 */
+        var loweredAt: Long? = null
+
         /** 正在申请（或拿着）的焦点类型。 */
         var gain: Gain? = null
     }
@@ -159,6 +162,9 @@ class AudioFocusPolicy(private val systemDucks: Boolean) {
     private var phoneToldLoss = false
 
     private var callPhase = CallPhase.IDLE
+
+    /** 进入当前通话状态的时间（振铃看门狗用，见 [RINGING_MAX_MILLIS]）。 */
+    private var callPhaseSince = 0L
 
     /** 语音助手在用：到这个时间还没报空闲就当空闲；null 表示空闲。 */
     private var assistantUntil: Long? = null
@@ -291,11 +297,13 @@ class AudioFocusPolicy(private val systemDucks: Boolean) {
             }
             Change.LOSS_TRANSIENT -> {
                 slot.state = State.LOST_TRANSIENT
+                slot.loweredAt = nowMillis
                 setLevel(slot, Level.MUTED, out)
                 if (media) tellPhone(PhoneChange.LOST_TRANSIENT, out)
             }
             Change.LOSS_TRANSIENT_CAN_DUCK -> {
                 slot.state = State.DUCKED
+                slot.loweredAt = nowMillis
                 setLevel(slot, if (systemDucks) Level.NORMAL else Level.DUCKED, out)
                 if (media) tellPhone(PhoneChange.DUCK, out)
             }
@@ -312,11 +320,16 @@ class AudioFocusPolicy(private val systemDucks: Boolean) {
         val out = ArrayList<Command>(3)
         if (phase != callPhase) {
             callPhase = phase
+            callPhaseSince = nowMillis
             val call = slot(AudioUsage.CALL)
             if (phase == CallPhase.IDLE) {
                 call.pinned = false
                 call.phoneWants = false
                 call.phoneAbandonedAt = nowMillis
+                // 挂断就是暂时失去/压低的终点：老车机 ROM 常常不再发 GAIN，只等系统通知的话
+                // 媒体会一直停在静音或 0.3 压低档（来电后音乐声音变小不恢复）。这里直接恢复；
+                // 若别的应用真的还占着焦点，系统会再发一次 LOSS/LOSS_TRANSIENT 把它压回去。
+                restoreMediaAfterCall(out)
             } else {
                 call.pinned = true
                 if (!call.state.active) request(call, Gain.TRANSIENT, nowMillis, out)
@@ -325,6 +338,17 @@ class AudioFocusPolicy(private val systemDucks: Boolean) {
         }
         update(nowMillis, out)
         return out
+    }
+
+    /** 通话结束（或振铃超时）时，把停在压低/暂时失去的媒体直接恢复正常，不等系统的 GAIN。 */
+    private fun restoreMediaAfterCall(out: MutableList<Command>) {
+        val media = slot(AudioUsage.MEDIA)
+        if (media.state != State.DUCKED && media.state != State.LOST_TRANSIENT) return
+        media.state = State.HELD
+        media.loweredAt = null
+        media.clearSelf()
+        setLevel(media, Level.NORMAL, out)
+        tellPhoneGained(out)
     }
 
     /**
@@ -351,7 +375,11 @@ class AudioFocusPolicy(private val systemDucks: Boolean) {
 
     /** 下一次需要 [onTick] 的时间；没有等着的为 null。 */
     val nextDeadlineMillis: Long?
-        get() = (slots.values.mapNotNull { releaseAt(it) } + listOfNotNull(assistantUntil)).minOrNull()
+        get() = (slots.values.mapNotNull { releaseAt(it) } + listOfNotNull(
+            assistantUntil,
+            if (callPhase == CallPhase.RINGING) callPhaseSince + RINGING_MAX_MILLIS else null,
+            slot(AudioUsage.MEDIA).takeIf { it.state == State.DUCKED }?.loweredAt?.plus(DUCK_MAX_MILLIS),
+        )).minOrNull()
 
     /**
      * 一次数据会话被手机拆掉：除了通话中钉住的通话焦点，其余放掉、音量恢复，不告诉手机。之后又回到「手机还没发过焦点消息」：
@@ -404,6 +432,25 @@ class AudioFocusPolicy(private val systemDucks: Boolean) {
 
     /** 到点就放掉；语音助手过期就当空闲。 */
     private fun update(nowMillis: Long, out: MutableList<Command>) {
+        // 振铃看门狗：手机丢了挂断消息时，媒体不能一直静音。接通（ACTIVE）不设超时。
+        if (callPhase == CallPhase.RINGING && nowMillis - callPhaseSince >= RINGING_MAX_MILLIS) {
+            callPhase = CallPhase.IDLE
+            callPhaseSince = nowMillis
+            val call = slot(AudioUsage.CALL)
+            call.pinned = false
+            call.phoneWants = false
+            call.phoneAbandonedAt = nowMillis
+            restoreMediaAfterCall(out)
+            applyAll(out)
+        }
+        // 压低看门狗：别的应用压低媒体后不发 GAIN（老系统常见），超时自恢复。
+        val media = slot(AudioUsage.MEDIA)
+        val loweredAt = media.loweredAt
+        if (media.state == State.DUCKED && callPhase == CallPhase.IDLE &&
+            loweredAt != null && nowMillis - loweredAt >= DUCK_MAX_MILLIS
+        ) {
+            restoreMediaAfterCall(out)
+        }
         assistantUntil?.let { until ->
             if (nowMillis >= until) {
                 assistantUntil = null
@@ -518,6 +565,12 @@ class AudioFocusPolicy(private val systemDucks: Boolean) {
 
         /** 手机报语音助手在用之后，最长这么久没报空闲就当空闲（免得一条消息丢了媒体一直压着）。 */
         const val ASSISTANT_STATE_MAX_MILLIS = 30_000L
+
+        /** 振铃最长这么久没接通也没挂断消息，就当通话已结束恢复媒体（手机丢消息兜底）。 */
+        const val RINGING_MAX_MILLIS = 120_000L
+
+        /** 媒体被压低最长这么久没收到 GAIN 就自恢复（老车机不发 GAIN 兜底；导航播报远短于此）。 */
+        const val DUCK_MAX_MILLIS = 90_000L
 
         fun gainOf(usage: AudioUsage): Gain = when (usage) {
             AudioUsage.MEDIA -> Gain.GAIN

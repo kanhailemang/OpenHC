@@ -439,4 +439,35 @@ class AudioFocusPolicyTest {
             "本来就没压过，空闲也不用恢复",
         )
     }
+
+    /** 挂断后系统不发 GAIN：媒体停在压低档也要在 IDLE 时直接恢复（来电后音乐变小不恢复）。 */
+    @Test
+    fun hangUpRestoresDuckedMediaWithoutSystemGain() {
+        val policy = AudioFocusPolicy(systemDucks = false)
+        policy.granted(policy.phoneRequested(media, 0), 0)
+        policy.granted(policy.callStateChanged(AudioFocusPolicy.CallPhase.RINGING, 1_000), 1_000)
+        policy.focusChanged(media, Change.LOSS_TRANSIENT_CAN_DUCK, 1_100)
+        val out = policy.callStateChanged(AudioFocusPolicy.CallPhase.IDLE, 60_000)
+        assertEquals(true, out.contains(Command.Volume(media, Level.NORMAL)))
+    }
+
+    /** 手机丢了挂断消息：振铃超时后媒体自恢复。 */
+    @Test
+    fun ringingWatchdogRestoresMedia() {
+        val policy = AudioFocusPolicy(systemDucks = true)
+        policy.granted(policy.phoneRequested(media, 0), 0)
+        policy.granted(policy.callStateChanged(AudioFocusPolicy.CallPhase.RINGING, 0), 0)
+        val out = policy.onTick(AudioFocusPolicy.RINGING_MAX_MILLIS)
+        assertEquals(true, out.contains(Command.Volume(media, Level.NORMAL)))
+    }
+
+    /** 别的应用压低媒体后不发 GAIN：压低超时自恢复。 */
+    @Test
+    fun duckWatchdogRestoresMedia() {
+        val policy = AudioFocusPolicy(systemDucks = false)
+        policy.granted(policy.phoneRequested(media, 0), 0)
+        policy.focusChanged(media, Change.LOSS_TRANSIENT_CAN_DUCK, 1_000)
+        val out = policy.onTick(1_000 + AudioFocusPolicy.DUCK_MAX_MILLIS)
+        assertEquals(true, out.contains(Command.Volume(media, Level.NORMAL)))
+    }
 }
